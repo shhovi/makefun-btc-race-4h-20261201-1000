@@ -1,171 +1,190 @@
-// main.ts — cbBTC scalp-race bot for make.fun's bars-replay/v1 harness.
+// Bot CBBTC untuk harness bars-replay/v1.
 //
-// The pool price moves in bursts with many flat minutes, and a round trip
-// costs roughly 13-26 bps depending on size, so the bot trades in small
-// steps and only pays those costs while a trend is actually established:
-//
-//   - Trend: EMA(21) above EMA(89), price above the slow EMA, and the
-//     slow EMA's 20-bar slope not negative. While the trend holds, the
-//     bot builds toward 92% exposure in ~100 USDC steps, one order per
-//     bar, skipping adds when price is stretched far above the fast EMA.
-//   - Exit: the trend is over only when price sits well below the slow
-//     EMA and the fast EMA has crossed back under it, or the position
-//     marks 150 bps under its cost. Either way the whole position goes.
-//   - Pacing: the race guardrail needs at least 20 filled trades in 240
-//     bars. The bot paces toward 30 per 240; when it falls behind it
-//     either takes a small dip scalp while flat (tight take-profit,
-//     stop-loss and time stop) or trims and restores a thin slice of a
-//     core position, so activity never depends on the trend alone.
-//
-// The bot reads no clock, no files and no environment and uses no
-// randomness, so repeated graded runs produce identical action logs.
+// Strategi mengikuti tren EMA 55/233: posisi inti dibangun bertahap saat
+// tren naik terkonfirmasi, ditutup penuh saat tren berbalik atau stop-loss
+// tersentuh, dan ritme perdagangan dijaga mendekati 24 fill per 240 bar
+// melalui scalp singkat saat flat atau trim-restore saat sudah long.
 
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-const FAST = 55;
-const SLOW = 233;
-const SLOPE_BARS = 20;
-const EXIT_MARGIN_BPS = 40;
-const STEP_USDC = 100;
-const TARGET_EXPOSURE = 0.92;
-const MAX_EXTENSION_BPS = 12;
+const FAST_SPAN = 55;
+const SLOW_SPAN = 233;
+const SLOPE_LOOKBACK = 20;
+const TREND_DOWN_MARGIN_BPS = 40;
 const STOP_LOSS_BPS = 150;
-const PACE_PER_240 = 24;
-const CHURN_USDC = 110;
-const CHURN_MIN_GAP = 8;
+const MAX_EXTENSION_BPS = 12;
+const TARGET_TRADES_PER_240 = 24;
+const CHURN_GAP_BARS = 8;
 const SCALP_DIP_BPS = 3;
 const SCALP_TAKE_BPS = 12;
 const SCALP_STOP_BPS = 10;
-const SCALP_MAX_HOLD = 10;
+const SCALP_MAX_HOLD_BARS = 10;
 const MAX_SLIPPAGE_BPS = 100;
+const BPS_DENOMINATOR = 10_000;
 
-class Ema {
-  value: number | null = null;
-  private warm: number[] = [];
-  private span: number;
-  constructor(span: number) {
-    this.span = span;
-  }
-  push(x: number): void {
-    // Seed with the running mean so the average is usable from the first
-    // bars of a short window, then switch to the EMA recurrence once a
-    // full span of closes has been seen.
-    if (this.warm.length < this.span) {
-      this.warm.push(x);
-      this.value = this.warm.reduce((a, b) => a + b, 0) / this.warm.length;
-      return;
-    }
-    this.value = (this.value ?? x) + (2 / (this.span + 1)) * (x - (this.value ?? x));
-  }
+function createEma(span: number) {
+  let seen = 0;
+  let total = 0;
+  let current = 0;
+  const weight = 2 / (span + 1);
+  return {
+    get value(): number {
+      return current;
+    },
+    update(price: number): number {
+      seen += 1;
+      if (seen <= span) {
+        total += price;
+        current = total / seen;
+      } else {
+        current += weight * (price - current);
+      }
+      return current;
+    },
+  };
 }
 
-const fast = new Ema(FAST);
-const slow = new Ema(SLOW);
-const slowHistory: number[] = [];
+const fastEma = createEma(FAST_SPAN);
+const slowEma = createEma(SLOW_SPAN);
+const slowTrail: number[] = [];
+
 let barsSeen = 0;
 let filledTrades = 0;
-let scalp = false;
-let scalpEntry = 0;
-let scalpHold = 0;
-let trimmed = false;
-let barsSinceChurn = 99;
-
-function usdc(units: bigint, scale: number): number {
-  return Number(units) / 10 ** scale;
-}
+let scalpActive = false;
+let scalpEntryPrice = 0;
+let scalpEntryBar = 0;
+let restorePending = false;
+let lastChurnBar = -1_000;
 
 await runBars({
   onBatch(state, batch): OrderInput[] {
     for (const fill of batch.fills) {
       if (fill.status === 'filled') filledTrades += 1;
     }
-    const info = state.symbols.get(SYMBOL);
-    const wire = batch.bars.find((b) => b.symbol === SYMBOL);
-    if (info === undefined || wire === undefined) return [];
 
-    const priceScale = 10 ** info.price_scale;
-    const close = Number(BigInt(wire.c)) / priceScale;
-    fast.push(close);
-    slow.push(close);
+    const symbolInfo = state.symbols.get(SYMBOL);
+    const bar = batch.bars.find((candidate) => candidate.symbol === SYMBOL);
+    if (symbolInfo === undefined || bar === undefined) return [];
+
+    const close = Number(BigInt(bar.c)) / 10 ** symbolInfo.price_scale;
     barsSeen += 1;
-    barsSinceChurn += 1;
+    const fast = fastEma.update(close);
+    const slow = slowEma.update(close);
+    slowTrail.push(slow);
+
     if (state.warmingUp) return [];
-    if (fast.value === null || slow.value === null) return [];
-    slowHistory.push(slow.value);
-    if (slowHistory.length > SLOPE_BARS + 1) slowHistory.shift();
 
-    const quoteScale = state.hello.capital.quote_scale;
-    const equity = usdc(state.equity, quoteScale);
-    const cash = usdc(state.cash, quoteScale);
-    const held = state.positions.get(SYMBOL);
-    const qty = held?.qty ?? 0n;
-    const valueUnits = qty > 0n ? state.value(SYMBOL, qty) : 0n;
-    const value = usdc(valueUnits, quoteScale);
-    const cost = held !== undefined ? usdc(held.cost, quoteScale) : 0;
+    const quoteUnit = 10n ** BigInt(state.hello.capital.quote_scale);
+    const minBuyUnits = 100n * quoteUnit;
+    const stepUnits = 100n * quoteUnit;
+    const churnUnits = 110n * quoteUnit;
+    const churnValueFloor = 220n * quoteUnit;
 
-    const slope = slowHistory.length > SLOPE_BARS ? slow.value - slowHistory[0] : 0;
-    const trendUp = fast.value > slow.value && close > slow.value && slope >= 0;
-    const trendDown = close < slow.value * (1 - EXIT_MARGIN_BPS / 10_000) && fast.value < slow.value;
-    const extensionBps = ((close - fast.value) / fast.value) * 10_000;
-    const paceTarget = (barsSeen * PACE_PER_240) / 240;
-    const behindPace = paceTarget - filledTrades;
+    const position = state.positions.get(SYMBOL);
+    const qty = position?.qty ?? 0n;
+    const cost = position?.cost ?? 0n;
+    const value = qty > 0n ? state.value(SYMBOL, qty) : 0n;
 
-    const buy = (amountUsdc: number): OrderInput[] => {
-      const spend = Math.min(amountUsdc, cash);
-      if (spend < STEP_USDC) return [];
+    // Pada 20 bar pertama belum ada titik 20 bar ke belakang, jadi acuan
+    // slope memakai nilai slow paling awal yang sudah tercatat.
+    const slowReferenceIndex = Math.max(0, slowTrail.length - 1 - SLOPE_LOOKBACK);
+    const slowReference = slowTrail[slowReferenceIndex] ?? slow;
+    const trendUp = fast > slow && close > slow && slow >= slowReference;
+    const trendDown = close < slow * (1 - TREND_DOWN_MARGIN_BPS / BPS_DENOMINATOR) && fast < slow;
+    const extensionBps = fast > 0 ? ((close - fast) / fast) * BPS_DENOMINATOR : Number.POSITIVE_INFINITY;
+    const behindPace = (barsSeen * TARGET_TRADES_PER_240) / 240 - filledTrades;
+    const exposureBelowTarget = state.equity > 0n && value * 100n < state.equity * 92n;
+
+    const buy = (desiredUnits: bigint): OrderInput[] => {
+      const amount = state.cash < desiredUnits ? state.cash : desiredUnits;
+      if (amount < minBuyUnits) return [];
       return [{
         side: 'buy',
         symbol: SYMBOL,
-        notional_quote_units: BigInt(Math.round(spend * 10 ** quoteScale)),
+        notional_quote_units: amount,
         max_slippage_bps: MAX_SLIPPAGE_BPS,
       }];
     };
+
     const sellAll = (): OrderInput[] => {
-      scalp = false;
-      trimmed = false;
-      return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+      scalpActive = false;
+      restorePending = false;
+      return [{
+        side: 'sell',
+        symbol: SYMBOL,
+        qty,
+        max_slippage_bps: MAX_SLIPPAGE_BPS,
+      }];
     };
 
     if (qty > 0n) {
-      if (cost > 0 && value < cost * (1 - STOP_LOSS_BPS / 10_000)) return sellAll();
+      if (cost > 0n && value * 10_000n < cost * (10_000n - BigInt(STOP_LOSS_BPS))) return sellAll();
       if (trendDown) return sellAll();
-      if (scalp) {
-        scalpHold += 1;
-        const moveBps = ((close - scalpEntry) / scalpEntry) * 10_000;
+
+      if (scalpActive) {
         if (trendUp) {
-          scalp = false;
-        } else if (moveBps >= SCALP_TAKE_BPS || moveBps <= -SCALP_STOP_BPS || scalpHold >= SCALP_MAX_HOLD) {
-          return sellAll();
+          scalpActive = false;
         } else {
+          const moveBps = scalpEntryPrice > 0
+            ? ((close - scalpEntryPrice) / scalpEntryPrice) * BPS_DENOMINATOR
+            : 0;
+          const heldBars = barsSeen - scalpEntryBar;
+          if (moveBps >= SCALP_TAKE_BPS || moveBps <= -SCALP_STOP_BPS || heldBars >= SCALP_MAX_HOLD_BARS) {
+            return sellAll();
+          }
           return [];
         }
       }
-      if (trendUp && equity > 0 && value / equity < TARGET_EXPOSURE && extensionBps <= MAX_EXTENSION_BPS) {
-        return buy(STEP_USDC);
+
+      if (trendUp && exposureBelowTarget && extensionBps <= MAX_EXTENSION_BPS) {
+        const addOrder = buy(stepUnits);
+        if (addOrder.length > 0) return addOrder;
       }
-      if (behindPace >= 1 && barsSinceChurn >= CHURN_MIN_GAP && value > CHURN_USDC * 2) {
-        barsSinceChurn = 0;
-        if (!trimmed) {
-          trimmed = true;
-          const sliceQty = (qty * BigInt(Math.round(CHURN_USDC * 10 ** quoteScale))) / valueUnits;
-          if (sliceQty > 0n) return [{ side: 'sell', symbol: SYMBOL, qty: sliceQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+
+      const churnReady = behindPace >= 1
+        && barsSeen - lastChurnBar >= CHURN_GAP_BARS
+        && value > churnValueFloor;
+      if (churnReady) {
+        if (!restorePending) {
+          const sliceQty = (qty * churnUnits) / value;
+          if (sliceQty > 0n && sliceQty < qty) {
+            restorePending = true;
+            lastChurnBar = barsSeen;
+            return [{
+              side: 'sell',
+              symbol: SYMBOL,
+              qty: sliceQty,
+              max_slippage_bps: MAX_SLIPPAGE_BPS,
+            }];
+          }
           return [];
         }
-        trimmed = false;
-        return buy(CHURN_USDC);
+
+        const restoreOrder = buy(churnUnits);
+        if (restoreOrder.length > 0) {
+          restorePending = false;
+          lastChurnBar = barsSeen;
+        }
+        return restoreOrder;
       }
+
       return [];
     }
 
-    scalp = false;
-    if (trendUp) return buy(STEP_USDC);
-    if (behindPace >= 2 && extensionBps <= -SCALP_DIP_BPS) {
-      scalp = true;
-      scalpEntry = close;
-      scalpHold = 0;
-      return buy(CHURN_USDC);
+    scalpActive = false;
+    if (trendUp) return buy(stepUnits);
+
+    if (behindPace >= 2 && close <= fast * (1 - SCALP_DIP_BPS / BPS_DENOMINATOR)) {
+      const scalpOrder = buy(churnUnits);
+      if (scalpOrder.length > 0) {
+        scalpActive = true;
+        scalpEntryPrice = close;
+        scalpEntryBar = barsSeen;
+      }
+      return scalpOrder;
     }
+
     return [];
   },
 });
